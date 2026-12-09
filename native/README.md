@@ -23,7 +23,8 @@ Requirements: **iOS 15+** or **macOS 12+**, Swift 5.9+.
 Add this repository URL in Xcode (**File → Add Package Dependencies...**) or in `Package.swift`:
 
 ```swift
-.package(url: "https://gitee.com/yemaoyang/cross-host-bridge.git", from: "1.0.0")
+.package(url: "https://github.com/YEMAOYANG/cross-host-bridge.git", from: "1.0.0")
+// China mirror: .package(url: "https://gitee.com/yemaoyang/cross-host-bridge.git", from: "1.0.0")
 ```
 
 Import `CrossHostBridge` in your Swift files.

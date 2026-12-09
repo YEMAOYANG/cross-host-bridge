@@ -20,13 +20,13 @@
     "rpc",
     "schema"
   ],
-  "homepage": "https://gitee.com/yemaoyang/cross-host-bridge#readme",
+  "homepage": "https://github.com/YEMAOYANG/cross-host-bridge#readme",
   "bugs": {
-    "url": "https://gitee.com/yemaoyang/cross-host-bridge/issues"
+    "url": "https://github.com/YEMAOYANG/cross-host-bridge/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://gitee.com/yemaoyang/cross-host-bridge.git"
+    "url": "git+https://github.com/YEMAOYANG/cross-host-bridge.git"
   },
   "license": "MIT",
   "author": "yemaoyang <346751186@qq.com>",

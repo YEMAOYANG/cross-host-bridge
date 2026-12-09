@@ -156,7 +156,8 @@ ipcMain.handle('host-bridge', async (event, request) => {
 
 - **方式一（Swift Package Manager）**：在 Xcode 中直接添加本仓库地址（产品名 `CrossHostBridge`）：
   ```swift
-  .package(url: "https://gitee.com/yemaoyang/cross-host-bridge.git", from: "1.0.0")
+  .package(url: "https://github.com/YEMAOYANG/cross-host-bridge.git", from: "1.0.0")
+  // 国内镜像：.package(url: "https://gitee.com/yemaoyang/cross-host-bridge.git", from: "1.0.0")
   ```
 - **方式二（源码直拷）**：将 [`native/ios/HostBridge.swift`](./native/ios/HostBridge.swift) 与 [`native/ios/HostBridgeRegistry.swift`](./native/ios/HostBridgeRegistry.swift) 加入 App Target。
 
