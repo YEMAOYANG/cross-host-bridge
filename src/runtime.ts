@@ -1,5 +1,5 @@
 import { BridgeError, hasMethod, parseResponse } from './core.js'
-import type { BridgeContract, BridgeRequest, BridgeResponse } from './core.js'
+import type { BridgeContract, BridgeNotification, BridgeRequest, BridgeResponse } from './core.js'
 
 export interface LegacyRequest {
   method: string
@@ -7,16 +7,32 @@ export interface LegacyRequest {
   callbackId?: string
 }
 
-export type WireRequest = BridgeRequest | LegacyRequest
-export type Platform = 'electron' | 'ios' | 'android' | 'web'
+export type WireRequest = BridgeRequest | BridgeNotification | LegacyRequest
+export type Platform = 'ios' | 'android' | 'electron' | 'flutter' | 'react-native' | 'webview2' | 'custom' | 'web'
 export type NativeEventListener = (data: unknown) => void
+
+export interface BridgeTransport {
+  platform?: Exclude<Platform, 'web'>
+  /**
+   * True when `send` returns a Promise/response envelope containing the business result
+   * (e.g. Electron IPC invoke or Flutter callHandler). False when completion arrives via
+   * the global callback (e.g. iOS WKWebView, Android JavascriptInterface, React Native, WebView2).
+   */
+  promiseResult?: boolean
+  send: (request: WireRequest) => unknown
+}
+
+export type BridgeTransportResolver =
+  | BridgeTransport
+  | ((method: string, target: BridgeWindow) => BridgeTransport | undefined)
 
 export interface BridgeWindow {
   hostBridge?: { invoke: (request: WireRequest) => unknown }
-  /** Compatibility alias for existing desktop clients. New hosts use hostBridge. */
-  ddjsqHost?: { invoke: (request: WireRequest) => unknown }
   webkit?: { messageHandlers?: Record<string, { postMessage: (request: WireRequest) => unknown } | undefined> }
   Android?: Record<string, unknown>
+  flutter_inappwebview?: { callHandler?: (handlerName: string, ...args: unknown[]) => unknown }
+  ReactNativeWebView?: { postMessage?: (message: string) => unknown }
+  chrome?: { webview?: { postMessage?: (message: unknown) => unknown } }
   __handleNativeCallback?: (callbackId: string, response: unknown) => void
   __NativeBridgeCallback?: Record<string, NativeEventListener | undefined>
 }
@@ -27,6 +43,26 @@ export interface BridgeOptions {
   timeoutMs?: number
   /** Wait briefly for a native interface injected after page initialization. */
   readyTimeoutMs?: number
+  /** Prefix for generated callback IDs. Defaults to 'chb_'. */
+  callbackIdPrefix?: string
+  /**
+   * Desktop/IPC bridge object names checked on `window` (each exposing `.invoke(request)`).
+   * Checked in order. Defaults to `['hostBridge']`.
+   */
+  hostGlobals?: readonly string[]
+  /**
+   * Android JavascriptInterface object names checked on `window`.
+   * Checked in order. Defaults to `['Android']`.
+   */
+  androidGlobals?: readonly string[]
+  /** Fallback method name on the Android interface object. Defaults to `'callNative'`. */
+  androidFallbackMethod?: string
+  /** Fallback handler name in `window.webkit.messageHandlers`. Defaults to `'NativeBridge'`. */
+  iosFallbackHandler?: string
+  /** Handler name passed to `window.flutter_inappwebview.callHandler`. Defaults to `'NativeBridge'`. */
+  flutterHandlerName?: string
+  /** Custom transport or resolver for additional host containers (HarmonyOS ArkWeb, Tauri, CEF, iframe, etc.). */
+  transport?: BridgeTransportResolver
 }
 
 interface EventSlot {
@@ -38,6 +74,7 @@ interface EventSlot {
 
 interface CallbackHub {
   callbacks: Map<string, (response: unknown) => void>
+  prefixes: Set<string>
   previous: BridgeWindow['__handleNativeCallback']
   listener: NonNullable<BridgeWindow['__handleNativeCallback']>
   events: Map<string, EventSlot>
@@ -45,30 +82,54 @@ interface CallbackHub {
   owners: number
 }
 
+const DEFAULT_CALLBACK_PREFIX = 'chb_'
+const PREFIX_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/
+const IDENTIFIER_PATTERN = /^[a-zA-Z_$][a-zA-Z0-9_$]{0,63}$/
+
 // Shared by v1, legacy, and multiple bundled copies of this package. A module-local
 // WeakMap alone would allow the last imported bundle to steal native callbacks.
 const hubKey = Symbol.for('cross-host-bridge/callback-hub/v1')
 const counterKey = Symbol.for('cross-host-bridge/request-counter/v1')
 type HubWindow = BridgeWindow & { [hubKey]?: CallbackHub; [counterKey]?: { value: number } }
 
-function nextCallbackId(target: HubWindow): string {
+function nextCallbackId(target: HubWindow, prefix: string): string {
   // Keep the counter for the window's lifetime, so a delayed response from a
   // disposed hub can never collide with a newly created bridge in that window.
   if (!target[counterKey]) Object.defineProperty(target, counterKey, { value: { value: 0 } })
-  return 'ddbridge_' + Date.now().toString(36) + '_' + (++target[counterKey]!.value).toString(36)
+  return prefix + Date.now().toString(36) + '_' + (++target[counterKey]!.value).toString(36)
 }
 
-function acquireHub(target: HubWindow): CallbackHub {
+function isOwnedPrefix(hub: CallbackHub, id: string): boolean {
+  if (hub.prefixes instanceof Set) {
+    for (const prefix of hub.prefixes) {
+      if (id.startsWith(prefix)) return true
+    }
+    return false
+  }
+  return id.startsWith(DEFAULT_CALLBACK_PREFIX)
+}
+
+function acquireHub(target: HubWindow, prefix: string): CallbackHub {
   const existing = target[hubKey]
-  if (existing) { existing.owners++; return existing }
+  if (existing) {
+    existing.owners++
+    if (!(existing.prefixes instanceof Set))
+      existing.prefixes = new Set([DEFAULT_CALLBACK_PREFIX])
+    existing.prefixes.add(prefix)
+    return existing
+  }
+  const prefixes = new Set<string>([DEFAULT_CALLBACK_PREFIX, prefix])
   const hub: CallbackHub = {
-    callbacks: new Map(), events: new Map(), previous: target.__handleNativeCallback,
+    callbacks: new Map(),
+    prefixes,
+    events: new Map(),
+    previous: target.__handleNativeCallback,
     owners: 1,
     listener: (id, response) => {
       if (typeof id !== 'string') return
       const callback = hub.callbacks.get(id)
       if (callback) callback(response)
-      else if (!id.startsWith('ddbridge_')) hub.previous?.(id, response)
+      else if (!isOwnedPrefix(hub, id)) hub.previous?.(id, response)
     },
   }
   Object.defineProperty(target, hubKey, { configurable: true, value: hub })
@@ -95,7 +156,9 @@ function addEvent(target: BridgeWindow, hub: CallbackHub, event: string, listene
     const events = target.__NativeBridgeCallback
     const previous = Object.prototype.hasOwnProperty.call(events, event) ? events[event] : undefined
     const created: EventSlot = {
-      listeners: new Set(), previous, target: events,
+      listeners: new Set(),
+      previous,
+      target: events,
       listener: (data) => {
         // One consumer must not prevent delivery to another consumer.
         for (const handler of [...created.listeners]) {
@@ -128,52 +191,166 @@ function removeEvent(target: BridgeWindow, hub: CallbackHub, event: string, list
   }
 }
 
-type Transport = { platform: Exclude<Platform, 'web'>; promiseResult: boolean; send: (request: WireRequest) => unknown }
+interface TransportConfig {
+  hostGlobals: readonly string[]
+  androidGlobals: readonly string[]
+  androidFallbackMethod: string
+  iosFallbackHandler: string
+  flutterHandlerName: string
+  customTransport?: BridgeTransportResolver
+}
 
-function resolveTransport(target: BridgeWindow, method: string): Transport | undefined {
-  if (typeof target.hostBridge?.invoke === 'function')
-    return { platform: 'electron', promiseResult: true, send: request => target.hostBridge!.invoke(request) }
-  if (typeof target.ddjsqHost?.invoke === 'function')
-    return { platform: 'electron', promiseResult: true, send: request => target.ddjsqHost!.invoke(request) }
+type ResolvedTransport = {
+  platform: Exclude<Platform, 'web'>
+  promiseResult: boolean
+  send: (request: WireRequest) => unknown
+}
+
+function validateGlobalNames(names: readonly string[], label: string): readonly string[] {
+  if (!Array.isArray(names) || names.length === 0 || names.some(name => typeof name !== 'string' || !IDENTIFIER_PATTERN.test(name)))
+    throw new BridgeError('INVALID_PARAMS', `无效的宿主全局配置: ${label}`)
+  return names
+}
+
+function resolveTransport(target: BridgeWindow, method: string, config: TransportConfig): ResolvedTransport | undefined {
+  if (config.customTransport) {
+    const resolved = typeof config.customTransport === 'function'
+      ? config.customTransport(method, target)
+      : config.customTransport
+    if (resolved && typeof resolved.send === 'function') {
+      return {
+        platform: resolved.platform ?? 'custom',
+        promiseResult: Boolean(resolved.promiseResult),
+        send: request => resolved.send(request),
+      }
+    }
+  }
+  const globals = target as Record<string, unknown>
+  for (const name of config.hostGlobals) {
+    const candidate = globals[name]
+    if (candidate && typeof candidate === 'object' && typeof (candidate as { invoke?: unknown }).invoke === 'function') {
+      const invoke = (candidate as { invoke: (request: WireRequest) => unknown }).invoke
+      return { platform: 'electron', promiseResult: true, send: request => invoke.call(candidate, request) }
+    }
+  }
+  const objectProto = Object.prototype as Record<string, unknown>
   const handlers = target.webkit?.messageHandlers
   if (handlers) {
-    const methodHandler = handlers[method]
-    const handler = typeof methodHandler?.postMessage === 'function' ? methodHandler : handlers.NativeBridge
+    // Real WKWebView UserMessageHandlersNamespace resolves slots dynamically on prototype/host objects.
+    // Allow non-Object.prototype lookups directly while blocking Object.prototype builtins.
+    const methodHandler = method in Object.prototype && !Object.prototype.hasOwnProperty.call(handlers, method)
+      ? undefined
+      : handlers[method]
+    const fallbackHandler = config.iosFallbackHandler in Object.prototype && !Object.prototype.hasOwnProperty.call(handlers, config.iosFallbackHandler)
+      ? undefined
+      : handlers[config.iosFallbackHandler]
+    const handler = typeof methodHandler?.postMessage === 'function' ? methodHandler : fallbackHandler
     if (typeof handler?.postMessage === 'function')
       return { platform: 'ios', promiseResult: false, send: request => handler.postMessage(request) }
   }
-  const android = target.Android
-  if (android) {
-    const handler = typeof android[method] === 'function' ? android[method] : android.callNative
-    if (typeof handler === 'function')
-      return { platform: 'android', promiseResult: false, send: request => handler.call(android, JSON.stringify(request)) }
+  for (const name of config.androidGlobals) {
+    const android = globals[name]
+    if (android && typeof android === 'object') {
+      const record = android as Record<string, unknown>
+      const dedicated = typeof record[method] === 'function' && record[method] !== objectProto[method]
+        ? record[method]
+        : undefined
+      const fallback = typeof record[config.androidFallbackMethod] === 'function' && record[config.androidFallbackMethod] !== objectProto[config.androidFallbackMethod]
+        ? record[config.androidFallbackMethod]
+        : undefined
+      const handler = (dedicated ?? fallback) as ((json: string) => unknown) | undefined
+      if (typeof handler === 'function')
+        return { platform: 'android', promiseResult: false, send: request => handler.call(android, JSON.stringify(request)) }
+    }
+  }
+  const flutter = target.flutter_inappwebview
+  if (flutter && typeof flutter.callHandler === 'function') {
+    return {
+      platform: 'flutter',
+      promiseResult: true,
+      send: request => flutter.callHandler!(config.flutterHandlerName, request),
+    }
+  }
+  const rn = target.ReactNativeWebView
+  if (rn && typeof rn.postMessage === 'function') {
+    return {
+      platform: 'react-native',
+      promiseResult: false,
+      send: request => rn.postMessage!(JSON.stringify(request)),
+    }
+  }
+  const webview2 = target.chrome?.webview
+  if (webview2 && typeof webview2.postMessage === 'function') {
+    return {
+      platform: 'webview2',
+      promiseResult: false,
+      send: request => webview2.postMessage!(request),
+    }
   }
   return undefined
 }
 
+function hasAnyNativeContainer(target: BridgeWindow, config: TransportConfig): boolean {
+  const globals = target as Record<string, unknown>
+  return Boolean(
+    config.hostGlobals.some(name => Boolean(globals[name]))
+    || config.androidGlobals.some(name => Boolean(globals[name]))
+    || target.webkit?.messageHandlers
+    || target.flutter_inappwebview
+    || target.ReactNativeWebView
+    || target.chrome?.webview,
+  )
+}
+
 export function createRuntime(contract: BridgeContract, options: BridgeOptions = {}) {
+  const callbackIdPrefix = options.callbackIdPrefix ?? DEFAULT_CALLBACK_PREFIX
+  if (typeof callbackIdPrefix !== 'string' || !PREFIX_PATTERN.test(callbackIdPrefix))
+    throw new BridgeError('INVALID_PARAMS', '回调标识前缀无效')
+  const transportConfig: TransportConfig = {
+    hostGlobals: validateGlobalNames(options.hostGlobals ?? ['hostBridge'], 'hostGlobals'),
+    androidGlobals: validateGlobalNames(options.androidGlobals ?? ['Android'], 'androidGlobals'),
+    androidFallbackMethod: options.androidFallbackMethod ?? 'callNative',
+    iosFallbackHandler: options.iosFallbackHandler ?? 'NativeBridge',
+    flutterHandlerName: options.flutterHandlerName ?? 'NativeBridge',
+    customTransport: options.transport,
+  }
+  if (!IDENTIFIER_PATTERN.test(transportConfig.androidFallbackMethod)
+    || !IDENTIFIER_PATTERN.test(transportConfig.iosFallbackHandler)
+    || !IDENTIFIER_PATTERN.test(transportConfig.flutterHandlerName))
+    throw new BridgeError('INVALID_PARAMS', '宿主桥接处理器名称无效')
+
   const target = options.window ?? (typeof window !== 'undefined' ? window as unknown as BridgeWindow : undefined)
   const timeoutMs = Math.max(1, options.timeoutMs ?? 10000)
   const readyTimeoutMs = Math.max(0, Math.min(timeoutMs, options.readyTimeoutMs ?? 600))
-  const hub = target ? acquireHub(target) : undefined
+  const hub = target ? acquireHub(target, callbackIdPrefix) : undefined
   const pending = new Set<(error: BridgeError) => void>()
   // Instance wrappers prevent identical functions subscribed by different owners
   // from being accidentally removed when just one owner is disposed.
   const subscriptions = new Map<string, Map<NativeEventListener, NativeEventListener>>()
   let disposed = false
 
-  const request = (method: string, params: unknown, versioned: boolean, notification = false,
-    inspectNotificationResponse = false): Promise<BridgeResponse | void> => {
+  const request = (
+    method: string,
+    params: unknown,
+    versioned: boolean,
+    notification = false,
+    inspectNotificationResponse = false,
+  ): Promise<BridgeResponse | void> => {
     if (disposed) return Promise.reject(new BridgeError('BRIDGE_DISPOSED', '桥接实例已释放'))
     if (typeof method !== 'string' || !hasMethod(contract, method))
       return Promise.reject(new BridgeError('UNSUPPORTED_METHOD', '未注册此桥接方法'))
     const definition = contract[method]
     if (!definition.params.is(params)) return Promise.reject(new BridgeError('INVALID_PARAMS', '桥接参数不符合方法定义'))
     if (!target || !hub) return Promise.reject(new BridgeError('UNSUPPORTED_HOST', '当前环境未提供客户端桥接接口'))
-    const callbackId = notification ? undefined : nextCallbackId(target)
+    const callbackId = notification ? undefined : nextCallbackId(target, callbackIdPrefix)
     let wire: WireRequest
     try {
-      const serialized = JSON.stringify({ ...(versioned ? { protocolVersion: 1 } : {}), method, params, ...(callbackId ? { callbackId } : {}) })
+      const serialized = JSON.stringify({
+        ...(versioned ? { protocolVersion: 1 } : {}),
+        method,
+        params,
+        ...(callbackId ? { callbackId } : {}),
+      })
       if (serialized.length > 32768) throw new Error('large')
       wire = JSON.parse(serialized) as WireRequest
       if (!definition.params.is(wire.params)) throw new Error('invalid serialized parameters')
@@ -220,20 +397,20 @@ export function createRuntime(contract: BridgeContract, options: BridgeOptions =
       const sendWhenReady = () => {
         if (settled) return
         try {
-          const transport = resolveTransport(target, method)
+          const transport = resolveTransport(target, method, transportConfig)
           if (!transport) {
             if (Date.now() - startedAt < readyTimeoutMs) { readinessTimer = setTimeout(sendWhenReady, 20); return }
-            const nativePresent = Boolean(target.hostBridge || target.ddjsqHost || target.Android || target.webkit?.messageHandlers)
+            const nativePresent = hasAnyNativeContainer(target, transportConfig)
             fail(new BridgeError(nativePresent ? 'UNSUPPORTED_METHOD' : 'UNSUPPORTED_HOST',
               nativePresent ? '当前客户端未提供此桥接方法' : '当前环境未提供客户端桥接接口'))
             return
           }
-          inspectResponse = notification && inspectNotificationResponse && transport.platform === 'electron'
+          inspectResponse = notification && inspectNotificationResponse && transport.promiseResult
           const result = transport.send(wire)
           const thenable = result !== null && (typeof result === 'object' || typeof result === 'function')
             && typeof (result as { then?: unknown }).then === 'function'
           // Native void notifications finish when sent; actual transport promise
-          // rejections still fail. Only Electron invoke responses are inspected.
+          // rejections still fail. Promise-based RPC transports (Electron/Flutter) are inspected when requested.
           if (transport.promiseResult || thenable)
             Promise.resolve(result).then(complete, () => fail(new BridgeError('NATIVE_ERROR', '无法连接客户端')))
           else if (notification) complete()
@@ -260,8 +437,8 @@ export function createRuntime(contract: BridgeContract, options: BridgeOptions =
     request,
     detectPlatform(): Platform {
       if (disposed || !target) return 'web'
-      for (const method of [...Object.keys(contract), 'NativeBridge', 'callNative']) {
-        const transport = resolveTransport(target, method)
+      for (const method of [...Object.keys(contract), transportConfig.iosFallbackHandler, transportConfig.androidFallbackMethod]) {
+        const transport = resolveTransport(target, method, transportConfig)
         if (transport) return transport.platform
       }
       return 'web'

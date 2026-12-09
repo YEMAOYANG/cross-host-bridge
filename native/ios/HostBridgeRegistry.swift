@@ -1,24 +1,38 @@
 import Foundation
 
 /// Only user-facing messages belong here; never expose internal exception details.
-struct HostBridgeFailure: Error {
-    let code: String
-    let message: String
+public struct HostBridgeFailure: Error {
+    public let code: String
+    public let message: String
+
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
 }
 
 /// Prepare data synchronously. Defer all side effects to afterReply.
-struct HostBridgeResult {
-    let data: [String: Any]
-    var afterReply: (() -> Void)? = nil
+public struct HostBridgeResult {
+    public let data: [String: Any]
+    public var afterReply: (() -> Void)?
+
+    public init(data: [String: Any], afterReply: (() -> Void)? = nil) {
+        self.data = data
+        self.afterReply = afterReply
+    }
 }
 
-struct HostBridgeCallContext {
-    let capabilities: [String]
+public struct HostBridgeCallContext {
+    public let capabilities: [String]
+
+    public init(capabilities: [String]) {
+        self.capabilities = capabilities
+    }
 }
 
 /// Immutable per-WebView registry. Unknown and duplicate methods are rejected.
 @MainActor
-final class HostBridgeRegistry {
+public final class HostBridgeRegistry {
     private struct Method {
         let mutating: Bool
         let validateParams: ([String: Any]) throws -> Void
@@ -27,19 +41,21 @@ final class HostBridgeRegistry {
     }
 
     private let methods: [String: Method]
-    let capabilities: [String]
+    public let capabilities: [String]
 
     private init(methods: [String: Method], capabilities: [String]) {
         self.methods = methods
         self.capabilities = capabilities
     }
 
-    func prepare(_ name: String, params: [String: Any], mutationPending: Bool) throws -> HostBridgeResult {
+    public func prepare(_ name: String, params: [String: Any], mutationPending: Bool) throws -> HostBridgeResult {
         guard let method = methods[name] else {
             throw HostBridgeFailure(code: "UNSUPPORTED_METHOD", message: "当前客户端暂不支持此功能")
         }
         do {
             try method.validateParams(params)
+        } catch let failure as HostBridgeFailure {
+            throw HostBridgeFailure(code: "INVALID_PARAMS", message: failure.message)
         } catch {
             throw HostBridgeFailure(code: "INVALID_PARAMS", message: "桥接参数不符合方法定义")
         }
@@ -52,6 +68,8 @@ final class HostBridgeRegistry {
         }
         do {
             try method.validateResult(result.data)
+        } catch let failure as HostBridgeFailure {
+            throw HostBridgeFailure(code: "INVALID_RESPONSE", message: failure.message)
         } catch {
             throw HostBridgeFailure(code: "INVALID_RESPONSE", message: "客户端返回的数据无效")
         }
@@ -59,12 +77,14 @@ final class HostBridgeRegistry {
     }
 
     @MainActor
-    final class Builder {
+    public final class Builder {
         private var methods: [String: Method] = [:]
         private var names: [String] = []
 
+        public init() {}
+
         @discardableResult
-        func register(
+        public func register(
             _ name: String,
             mutating: Bool = false,
             validateParams: @escaping ([String: Any]) throws -> Void,
@@ -81,7 +101,7 @@ final class HostBridgeRegistry {
             return self
         }
 
-        func build() -> HostBridgeRegistry {
+        public func build() -> HostBridgeRegistry {
             HostBridgeRegistry(methods: methods, capabilities: names)
         }
     }

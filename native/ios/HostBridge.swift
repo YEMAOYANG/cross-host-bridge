@@ -2,13 +2,15 @@ import CoreFoundation
 import Foundation
 import WebKit
 
-/// iOS 15+. Own one instance per fresh WKWebView and retain it until dispose().
-/// The bridge owns NativeBridge and navigationDelegate; do not replace either.
-/// Load only an authenticated local bundle with the supplied restrictive CSP.
+/// iOS 15+ / macOS 12+. Own one instance per fresh WKWebView and retain it until dispose().
+/// The bridge owns its script message handler and navigationDelegate; do not replace either.
+/// Load only an authenticated local bundle with restrictive CSP.
 @MainActor
-final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+public final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private weak var webView: WKWebView?
     private let entryURL: URL
+    private let handlerName: String
+    private let allowLegacyEnvelope: Bool
     private var registry: HostBridgeRegistry?
     private var disposed = false
     private var documentReady = false
@@ -16,12 +18,21 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var pendingID: String?
     private var pendingAction: (() -> Void)?
     // Never evict IDs: an evicted request could execute a side effect again.
-    // After 4096 unique requests the host must create a fresh WebView.
+    // After 4096 requests the host must create a fresh WebView.
     private var seenIDs = Set<String>()
+    private var requestCount = 0
 
-    init(webView: WKWebView, entryURL: URL,
-         registry: HostBridgeRegistry) throws {
+    public init(
+        webView: WKWebView,
+        entryURL: URL,
+        registry: HostBridgeRegistry,
+        handlerName: String = "NativeBridge",
+        allowLegacyEnvelope: Bool = false
+    ) throws {
         precondition(Thread.isMainThread)
+        guard handlerName.range(of: "^[a-zA-Z_$][a-zA-Z0-9_$]{0,63}$", options: .regularExpression) != nil else {
+            throw HostBridgeFailure(code: "INVALID_CONFIGURATION", message: "桥接处理器名称无效")
+        }
         let entry = entryURL.resolvingSymlinksInPath().standardizedFileURL
         var isDirectory: ObjCBool = false
         guard entryURL.isFileURL, entryURL.host?.isEmpty != false,
@@ -37,31 +48,62 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
         self.webView = webView
         self.entryURL = entry
+        self.handlerName = handlerName
+        self.allowLegacyEnvelope = allowLegacyEnvelope
         self.registry = registry
         super.init()
-        webView.configuration.userContentController.add(WeakHostMessageHandler(self), name: "NativeBridge")
+        webView.configuration.userContentController.add(WeakHostMessageHandler(self), name: handlerName)
         webView.navigationDelegate = self
     }
 
-    func load() {
+    public func load() {
         precondition(Thread.isMainThread)
         guard !disposed, let webView else { return }
         invalidateDocument()
         webView.loadFileURL(entryURL, allowingReadAccessTo: entryURL.deletingLastPathComponent())
     }
 
+    /// Pushes a structured JSON event to `window.__NativeBridgeCallback[event](data)`.
+    /// Safe no-op if the trusted document is not currently active.
+    public func emit(_ event: String, data: Any = [String: Any]()) throws {
+        precondition(Thread.isMainThread)
+        guard event.range(of: "^[a-zA-Z0-9_.:-]{1,160}$", options: .regularExpression) != nil else {
+            throw HostBridgeFailure(code: "INVALID_PARAMS", message: "原生事件名称无效")
+        }
+        let payload: Any = (data is NSNull) ? NSNull() : data
+        guard JSONSerialization.isValidJSONObject([event, payload]),
+              let encoded = try? JSONSerialization.data(withJSONObject: [event, payload]),
+              let json = String(data: encoded, encoding: .utf8) else {
+            throw HostBridgeFailure(code: "INVALID_PARAMS", message: "原生事件数据必须可序列化为 JSON")
+        }
+        guard let webView, active(webView, generation: generation) else { return }
+        let arguments = json.replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        let script = """
+        (() => {
+            const args = \(arguments);
+            const target = window.__NativeBridgeCallback;
+            if (!target || typeof target[args[0]] !== 'function') return false;
+            target[args[0]](args[1]);
+            return true;
+        })();
+        """
+        webView.evaluateJavaScript(script, completionHandler: nil)
+    }
+
     /// Call before releasing/closing the view; idempotent and main-thread only.
-    func dispose() {
+    public func dispose() {
         precondition(Thread.isMainThread)
         guard !disposed else { return }
         disposed = true
         invalidateDocument()
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "NativeBridge")
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: handlerName)
         if webView?.navigationDelegate === self { webView?.navigationDelegate = nil }
         webView?.stopLoading()
         webView = nil
         registry = nil
         seenIDs.removeAll()
+        requestCount = 0
     }
 
     private func trusted(_ url: URL?) -> Bool {
@@ -81,9 +123,9 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         pendingAction = nil
     }
 
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    public func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         precondition(Thread.isMainThread)
-        guard message.name == "NativeBridge", message.frameInfo.isMainFrame,
+        guard message.name == handlerName, message.frameInfo.isMainFrame,
               trusted(message.frameInfo.request.url), let view = message.webView,
               controller === view.configuration.userContentController,
               active(view, generation: generation) else { return }
@@ -92,19 +134,55 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     private func dispatch(_ body: Any, webView: WKWebView) {
         let expected = generation
-        guard let registry, let request = body as? [String: Any], let id = request["callbackId"] as? String,
-              (1...160).contains(id.utf8.count), id.utf8.allSatisfy({
-                  (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
-              }), !seenIDs.contains(id) else { return }
-        guard seenIDs.count < 4096 else {
-            replyError(id, HostBridgeFailure(code: "SESSION_LIMIT", message: "请重新打开页面"), webView: webView)
-            return
+        guard let registry, let request = body as? [String: Any] else { return }
+        let id: String?
+        if let rawID = request["callbackId"] {
+            guard let stringID = rawID as? String,
+                  (1...160).contains(stringID.utf8.count),
+                  stringID.utf8.allSatisfy({
+                      (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
+                  }),
+                  !seenIDs.contains(stringID) else { return }
+            id = stringID
+        } else {
+            id = nil
         }
-        seenIDs.insert(id)
+
+        if let id {
+            guard requestCount < 4096 else {
+                replyError(id, HostBridgeFailure(code: "SESSION_LIMIT", message: "请重新打开页面"), webView: webView)
+                return
+            }
+            seenIDs.insert(id)
+        } else {
+            guard requestCount < 4096 else { return }
+        }
+        requestCount += 1
+
         do {
-            guard Set(request.keys) == Set(["protocolVersion", "method", "params", "callbackId"]),
-                  let version = request["protocolVersion"] as? NSNumber,
-                  CFGetTypeID(version) != CFBooleanGetTypeID(), version.doubleValue == 1,
+            let keys = Set(request.keys)
+            let hasVersion = request["protocolVersion"] != nil
+            let validEnvelope: Bool
+            if hasVersion {
+                let expectedKeys: Set<String> = id != nil
+                    ? ["protocolVersion", "method", "params", "callbackId"]
+                    : ["protocolVersion", "method", "params"]
+                if let version = request["protocolVersion"] as? NSNumber,
+                   CFGetTypeID(version) != CFBooleanGetTypeID(),
+                   version.doubleValue == 1,
+                   keys == expectedKeys {
+                    validEnvelope = true
+                } else {
+                    validEnvelope = false
+                }
+            } else {
+                let expectedKeys: Set<String> = id != nil
+                    ? ["method", "params", "callbackId"]
+                    : ["method", "params"]
+                validEnvelope = allowLegacyEnvelope && keys == expectedKeys
+            }
+
+            guard validEnvelope,
                   let method = request["method"] as? String,
                   let params = request["params"] as? [String: Any],
                   JSONSerialization.isValidJSONObject(request),
@@ -116,15 +194,21 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 throw HostBridgeFailure(code: "INVALID_RESPONSE", message: "客户端返回的数据无效")
             }
             guard active(webView, generation: expected) else { return }
+            guard let id else {
+                result.afterReply?()
+                return
+            }
             if let action = result.afterReply {
                 pendingID = id
                 pendingAction = action
             }
             reply(id, ["success": true, "data": result.data], webView: webView, runAction: result.afterReply != nil)
         } catch let failure as HostBridgeFailure {
-            replyError(id, failure, webView: webView)
+            if let id { replyError(id, failure, webView: webView) }
         } catch {
-            replyError(id, HostBridgeFailure(code: "NATIVE_ERROR", message: "客户端暂时无法完成此操作"), webView: webView)
+            if let id {
+                replyError(id, HostBridgeFailure(code: "NATIVE_ERROR", message: "客户端暂时无法完成此操作"), webView: webView)
+            }
         }
     }
 
@@ -162,8 +246,8 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+    public func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard !disposed, self.webView === webView, action.targetFrame?.isMainFrame == true,
               trusted(action.request.url) else { decisionHandler(.cancel); return }
         // A hash change stays in the same document; all other loads invalidate pending actions.
@@ -175,21 +259,21 @@ final class HostBridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         decisionHandler(.allow)
     }
 
-    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+    public func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         decisionHandler(!disposed && self.webView === webView && response.isForMainFrame
             && trusted(response.response.url) ? .allow : .cancel)
     }
 
-    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         invalidateDocument()
     }
 
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         documentReady = !disposed && self.webView === webView && trusted(webView.url)
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         invalidateDocument()
     }
 }

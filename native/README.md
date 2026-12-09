@@ -1,128 +1,165 @@
-> 可选内部参考实现：活动客户端交付仅为 H5 dist 和桥接指令，各端可自行实现，无需采用下述源码。
+# Native Host SDKs (iOS & Android)
 
-# iOS / Android 活动接入
+`cross-host-bridge` ships zero-dependency native host implementations for **iOS / macOS (`WKWebView`)** and **Android (`android.webkit.WebView`)** designed specifically for authenticated local/offline WebView bundles.
 
-每个平台的接入文件都在一个目录里。iOS 将 `ios/` 的全部 Swift 文件加入同一个 App target；Android 将 `android/` 的全部顶层 Kotlin 文件加入 App 模块，并保留各自的 package 声明。无需从活动项目另外复制业务注册文件，也不需要 npm、Swift Package 或 Maven 发布。
+## Architecture Overview
 
-离线网页由活动项目打包。将完整 `activity/` 目录加入 iOS App Bundle，或复制到 Android 的 `app/src/main/assets/activity/`，保留其中全部文件和层级。
+- **Immutable Method Registry (`HostBridgeRegistry`)**: Assemble all business methods before creating the WebView. Duplicate names, invalid identifiers (> 64 chars), unknown methods, and > 100 registrations are rejected.
+- **Strict Content Boundary**:
+  - **iOS**: Loads a verified local file URL (`file://.../index.html`) restricting read access to its parent directory. Only the main frame of that exact document (including `#hash` changes) may navigate or send bridge messages.
+  - **Android**: Serves packaged assets from `https://appassets.androidplatform.net/assets/<dir>/` via AndroidX `WebViewAssetLoader` (`TrustedAssetBundle`), disabling `file://` and `content://` access and blocking all external network requests inside the bridged WebView.
+- **Deferred Side Effects (`afterReply`)**: Register navigation or container-closing methods with `mutating = true`. Validate and prepare synchronously, then return the side-effect closure in `afterReply`. The bridge executes the side effect **only after** JavaScript confirms receipt of the callback, preventing teardown races.
+- **Bidirectional Events (`emit`)**: Push structured JSON events from Swift or Kotlin to `bridge.on(event, listener)` in JavaScript via `hostBridge.emit(...)`.
+- **Protocol Flexibility**: Enforces strict `v1` envelopes (`{ protocolVersion: 1, method, params, callbackId? }`) by default, supports one-way notifications (`callbackId` omitted), and optionally accepts legacy unversioned `{ method, params, callbackId? }` envelopes when `allowLegacyEnvelope = true`.
 
-## iOS 快速接入
+---
 
-iOS 15+，UIKit + WKWebView。`ActivityEntryPoint` 已负责创建容器、加载 `activity/index.html`、导航和关闭时释放桥接。App 只需提供真实页面工厂：
+## iOS / macOS Integration (`WKWebView`)
+
+Requirements: **iOS 15+** or **macOS 12+**, Swift 5.9+.
+
+### Option A: Swift Package Manager
+
+Add this repository URL in Xcode (**File → Add Package Dependencies...**) or in `Package.swift`:
 
 ```swift
-import UIKit
+.package(url: "https://gitee.com/yemaoyang/cross-host-bridge.git", from: "1.0.0")
+```
+
+Import `CrossHostBridge` in your Swift files.
+
+### Option B: Direct Source Copy
+
+Copy [`ios/HostBridge.swift`](./ios/HostBridge.swift) and [`ios/HostBridgeRegistry.swift`](./ios/HostBridgeRegistry.swift) directly into your App target.
+
+### Usage Example (Swift)
+
+```swift
+import WebKit
+import CrossHostBridge // Omit this import if copying source files directly into your target
 
 @MainActor
-func openActivity(
-    from presenter: UIViewController,
-    makeAccelerator: @escaping ActivityNavigationAdapter.PageFactory,
-    makeMembership: @escaping ActivityNavigationAdapter.PageFactory
-) throws {
-    try ActivityEntryPoint.open(
-        from: presenter,
-        accelerator: makeAccelerator,
-        membership: makeMembership
+func attachBridge(to webView: WKWebView, entryURL: URL) throws -> HostBridge {
+    let builder = HostBridgeRegistry.Builder()
+
+    try builder.register(
+        "getAppInfo",
+        validateParams: { params in
+            guard params.isEmpty else {
+                throw HostBridgeFailure(code: "INVALID_PARAMS", message: "Expected empty params")
+            }
+        },
+        validateResult: { data in
+            guard data["platform"] is String, data["appVersion"] is String else {
+                throw HostBridgeFailure(code: "INVALID_RESPONSE", message: "Invalid host info")
+            }
+        }
+    ) { _, context in
+        HostBridgeResult(data: [
+            "platform": "ios",
+            "appVersion": "1.0.0",
+            "capabilities": context.capabilities,
+        ])
+    }
+
+    try builder.register(
+        "openSettings",
+        mutating: true,
+        validateParams: { _ in },
+        validateResult: { _ in }
+    ) { _, _ in
+        HostBridgeResult(data: ["accepted": true]) {
+            // Executed after JS receives { success: true, data: { accepted: true } }
+        }
+    }
+
+    let bridge = try HostBridge(
+        webView: webView,
+        entryURL: entryURL,
+        registry: builder.build(),
+        handlerName: "NativeBridge",
+        allowLegacyEnvelope: false
     )
+    bridge.load()
+
+    // Push a native event to JS listeners (`bridge.on('networkChanged', ...)`):
+    try? bridge.emit("networkChanged", data: ["online": true])
+
+    // Retain `bridge` for the lifetime of the WebView; call `bridge.dispose()` before closing.
+    return bridge
 }
 ```
 
-页面工厂接收 `source: String?` 并返回真实 `UIViewController`，准备期间不执行跳转；实际跳转由适配器在 H5 收到确认后执行。没有的页面省略对应参数，仅预览资源时可调用 `try ActivityEntryPoint.open(from: presenter)`。入口可传 `resourceBundle`，版本号读取 App 的 `CFBundleShortVersionString`。调用方按自己的 UI 处理抛出的错误。
+---
 
-## Android 快速接入
+## Android Integration (`WebView`)
 
-需要 AndroidX WebKit；保留现有工程兼容的版本配置。将 `android/consumer-rules.pro` 添加到 App 的 release 混淆规则，直接复制源码时它不会自动生效。下例使用现有 Android Activity 承载活动 WebView：
+Requirements: **AndroidX WebKit** (`androidx.webkit:webkit`).
+
+1. Copy [`android/HostBridge.kt`](./android/HostBridge.kt), [`android/HostBridgeRegistry.kt`](./android/HostBridgeRegistry.kt), [`android/HostWebViewClient.kt`](./android/HostWebViewClient.kt), and [`android/TrustedAssetBundle.kt`](./android/TrustedAssetBundle.kt) into your module (package `dev.crosshost.bridge`).
+2. Add [`android/consumer-rules.pro`](./android/consumer-rules.pro) to your release ProGuard / R8 configuration so `@JavascriptInterface` methods are preserved.
+3. Place your offline H5 bundle inside `app/src/main/assets/<bundleDir>/` (for example `app/src/main/assets/webapp/index.html`).
+
+### Usage Example (Kotlin)
 
 ```kotlin
-import android.app.Activity
-import android.content.Intent
-import com.ddjsq.activity.integration.ActivityNavigationAdapter
-import com.ddjsq.activity.integration.ActivityWebViewContainer
+import android.webkit.WebView
+import dev.crosshost.bridge.HostBridge
+import dev.crosshost.bridge.HostBridgeRegistry
+import dev.crosshost.bridge.HostBridgeResult
+import dev.crosshost.bridge.TrustedAssetBundle
+import org.json.JSONArray
+import org.json.JSONObject
 
-fun mountActivity(
-    owner: Activity,
-    appVersion: String,
-    acceleratorIntent: ((String?) -> Intent)?,
-    membershipIntent: ((String?) -> Intent)?
-): ActivityWebViewContainer {
-    val navigation = ActivityNavigationAdapter.forActivity(
-        activity = owner,
-        acceleratorIntent = acceleratorIntent,
-        membershipIntent = membershipIntent
+fun attachBridge(webView: WebView): HostBridge {
+    val registry = HostBridgeRegistry.Builder()
+        .register(
+            name = "getAppInfo",
+            validateParams = { require(it.length() == 0) },
+            validateResult = { require(it.opt("platform") is String) }
+        ) { _, context ->
+            HostBridgeResult(
+                JSONObject()
+                    .put("platform", "android")
+                    .put("appVersion", "1.0.0")
+                    .put("capabilities", JSONArray(context.capabilities))
+            )
+        }
+        .register(
+            name = "closeContainer",
+            mutating = true,
+            validateParams = { require(it.length() == 0) },
+            validateResult = {}
+        ) { _, _ ->
+            HostBridgeResult(JSONObject().put("accepted", true)) {
+                // Executed on UI thread after JS callback delivery
+            }
+        }
+        .build()
+
+    val bridge = HostBridge.install(
+        webView = webView,
+        registry = registry,
+        configuration = TrustedAssetBundle("webapp", "index.html"),
+        javascriptInterfaceName = "Android",
+        allowLegacyEnvelope = false
     )
-    val container = ActivityWebViewContainer(owner, navigation, appVersion)
-    owner.setContentView(container.view)
-    container.load()
-    return container
+    bridge.load()
+
+    // Push a native event to JS listeners (`bridge.on('networkChanged', ...)`):
+    bridge.emit("networkChanged", JSONObject().put("online", true))
+
+    // Call bridge.dispose() in Activity/Fragment onDestroy before webView.destroy().
+    return bridge
 }
 ```
 
-保存返回的 `container`，在宿主 `onResume` / `onPause` / `onDestroy` 中对应调用 `container.onResume()` / `container.onPause()` / `container.dispose()`，这些操作均在主线程进行。Intent 工厂返回 App 内真实页面的显式 Intent；不支持的页面传 `null`。`forActivity` 默认使用 `finish()` 关闭宿主 Activity；若现有容器采用 Fragment、Compose 或其他导航方式，直接构造 `ActivityNavigationAdapter` 并绑定实际关闭回调。
+---
 
-## 活动方法与底层包装器
+## Security Guidelines
 
-`ActivityBridge` 已注册 `getHostInfo`、`openPage`、`closeWebView`。有至少一个真实目标页面时才注册 `openPage`，支持关闭时才注册 `closeWebView`，能力列表来自实际注册结果。
-
-已有自己的 WebView 容器时，可以直接使用 `ActivityBridge` 和 `ActivityNavigationService`：iOS 调用 `ActivityBridge(webView:entryURL:navigation:appVersion:)`，Android 调用 `ActivityBridge.install(webView, navigation, appVersion)`，然后 `load()`，销毁前 `dispose()`。通用接收器、活动定义、容器和路由适配器都已经包含在当前平台目录。
-
-Swift / Kotlin 方法定义分别维护在 `ActivityBridge.swift` / `ActivityBridge.kt`，JS 定义位于 `src/activity-contract.ts`。修改跨端方法时一起更新；原生源码不由 TypeScript 构建生成。
-
-## 自定义方法注册（按需）
-
-下面是通用 `HostBridge` 接入细节。普通活动接入无需自行配置这些注册项。
-
-The immutable registry is assembled before the WebView is created. Register new business methods in the consuming app; the transport dispatcher does not change. Each registration includes a parameter validator, result validator and synchronous preparation handler. The registry rejects duplicate/unknown methods, names longer than 64 characters, and more than 100 registrations. Capabilities are the actual registered names.
-
-### Android
-
-Requires AndroidX WebKit. Include `android/consumer-rules.pro` in release builds. Kotlin package: `dev.crosshost.bridge`.
-
-```kotlin
-val registry = HostBridgeRegistry.Builder()
-    .register("echo", validateParams = { require(it.opt("text") is String) },
-        validateResult = { require(it.opt("text") is String) }) { params, _ ->
-        HostBridgeResult(JSONObject().put("text", params.getString("text")))
-    }.build()
-val bridge = HostBridge.install(webView, registry, TrustedAssetBundle("client"))
-// Load src/main/assets/client/index.html and only resources below client/.
-bridge.load()
-// Before destroying the container:
-bridge.dispose()
-```
-
-`TrustedAssetBundle(assetDirectory, entryFile = "index.html")` accepts only safe local asset path segments. The HTTPS asset-loader origin is fixed to `appassets.androidplatform.net`; arbitrary remote URLs are rejected. The entry document and asset directory are application configuration, not business names embedded in the transport.
-
-### iOS
-
-iOS 15+. Include both `HostBridge.swift` and `HostBridgeRegistry.swift` in the app target. Calls, registration, installation and disposal run on the main actor.
-
-```swift
-let builder = HostBridgeRegistry.Builder()
-try builder.register("echo", validateParams: { params in
-    guard params["text"] is String else {
-        throw HostBridgeFailure(code: "INVALID_PARAMS", message: "Expected text")
-    }
-}, validateResult: { data in
-    guard data["text"] is String else {
-        throw HostBridgeFailure(code: "INVALID_RESPONSE", message: "Expected text")
-    }
-}) { params, _ in
-    HostBridgeResult(data: ["text": params["text"]!])
-}
-let bridge = try HostBridge(webView: webView, entryURL: verifiedLocalEntry,
-                            registry: builder.build())
-bridge.load()
-// Retain bridge until the container closes, then call bridge.dispose().
-```
-
-The entry must be an existing local HTML file. Read access is restricted to its parent directory. Only that exact document, optionally with a hash fragment, may navigate or send messages. Remote origins are not accepted. iOS validates each message's WebView, controller and main frame.
-
-## Side effects and lifecycle
-
-Register navigation or another mutation with `mutating = true`, prepare without side effects, and return `HostBridgeResult(data, afterReply)` (Swift label: `afterReply:`). The bridge executes the action only after JavaScript has received the success callback. A pending mutation rejects other mutations; read methods remain usable. Failed callback delivery, document changes and disposal cancel the pending action. Action failures after acceptance are handled by the host UI and do not send a second response.
-
-Wire requests are `{protocolVersion:1, method, params, callbackId}`. The existing interfaces remain `webkit.messageHandlers.NativeBridge.postMessage(request)`, `Android.callNative(JSON.stringify(request))`, and `window.__handleNativeCallback(callbackId, response)`. Request IDs are deduplicated for the lifetime of a bridge and never evicted. After 4096 unique requests, create a new WebView and bridge. Validators map invalid input to `INVALID_PARAMS` and invalid host results to `INVALID_RESPONSE`.
-
-Use a fresh dedicated WebView and an authenticated local bundle with restrictive CSP including `frame-src 'none'; object-src 'none'; base-uri 'none'`. Do not replace the installed navigation delegate/client. Android's legacy JavaScript interface does not expose the calling frame or origin: it therefore depends on this local-only content boundary and CSP, and is not suitable for arbitrary or untrusted HTML. It must not be installed on a general browser WebView.
-
-`android/tests/HostBridgeRegistryCheck.kt` and `android/tests/ActivityBridgeRegistryCheck.kt` exercise the generic registry and activity definitions on the JVM using a real `org.json` implementation. They do not replace Android WebView integration testing or an Xcode build. iOS sources must be compiled and verified in the consuming Xcode project.
+1. **Dedicated WebView**: Always pass a fresh, dedicated WebView instance. Never attach `HostBridge` to a general-purpose browser WebView that loads untrusted remote URLs.
+2. **Content Security Policy (CSP)**: Include a strict CSP in your offline `index.html`, such as:
+   `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'none'; object-src 'none'; base-uri 'none'`
+3. **Replay & Session Limits**: Request `callbackId`s are deduplicated for the lifetime of a `HostBridge` instance and never evicted. After 4,096 requests, create a fresh WebView and bridge session.
+4. **Verification**: [`android/tests/HostBridgeRegistryCheck.kt`](./android/tests/HostBridgeRegistryCheck.kt) exercises registry validation, capabilities, mutation locking, deferred actions, and `TrustedAssetBundle` path traversal defenses on the JVM.

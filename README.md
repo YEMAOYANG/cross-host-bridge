@@ -1,220 +1,385 @@
 # cross-host-bridge
 
-活动 H5 与 Electron 使用的本地通信 SDK。活动调用沿用官网已对接的 `{ method, params, callbackId? }` 协议；iOS、Android 继续使用各自已有接收代码。`private: true`，不发布 npm，也不依赖 Vue 或 Nuxt。
+简体中文 | [English](./README.en.md)
 
-活动对外交付仅包含 H5 dist 和桥接指令，各客户端按协议自行实现即可。以下是内部开发或选择复用 SDK 时的用法，原生参考源码不随 H5 交付：
+**零运行时依赖、端到端 Schema 强类型校验**的跨平台 JavaScript / WebView 通信桥接 SDK。
 
-| 使用方 | 引用什么 | 业务代码需要做什么 |
-| --- | --- | --- |
-| 活动 H5 | `cross-host-bridge/activity` | 用 `getToken` 读取登录凭证，按钮调用 `bridge.notify(...)` |
-| Electron | `cross-host-bridge/activity` | 返回当前登录 token，将打开页面、关闭活动绑定到实际业务 |
-| iOS / Android | H5 dist 和桥接指令 | 实现 `getToken` 回调，在已有 `openPage` 接收代码中映射跳转与关闭业务 ID |
+原生一等支持 **iOS (`WKWebView`)** 与 **Android (`WebView`)**，开箱兼容 **Electron**、**Flutter (`flutter_inappwebview`)**、**React Native (`react-native-webview`)**、**Windows WebView2**，并提供自定义传输适配器以接入 **HarmonyOS ArkWeb**、**Tauri**、**CEF**、**iframe** 等任意宿主容器。
 
-活动项目不再需要另建、编译或引用一个 `activity-bridge` 包。iOS / Android 无需引入本 SDK 或运行 TypeScript 构建。
+---
 
-## H5 / Electron 本地接入
+## 核心特性
 
-把本项目与使用它的项目放在同一父目录，在消费项目中引用：
+- **零运行时依赖 & 双模块输出**：同时输出原生 ESM（`import`，支持 `sideEffects: false` Tree-shaking）与 CommonJS（`require`），内置完整 `.d.ts` 类型声明，包体积轻量。
+- **移动端优先（iOS & Android 开箱即用）**：
+  - 随包提供生产级 Swift 原生宿主实现（[`native/ios`](./native/ios)，支持 **Swift Package Manager** 或源码直拷）与 Kotlin 原生宿主实现（[`native/android`](./native/android)，基于 AndroidX `WebViewAssetLoader` 安全本地资源边界）。
+  - 同时兼容**按方法名独立注入**与**统一入口回退**（iOS `NativeBridge` / Android `callNative`），支持 Android 同步 JSON 返回与异步回调，并提供原生主动向 H5 推送事件的 `bridge.emit(...)` 双向通信闭环。
+- **端到端契约与运行时校验**：
+  - 一处定义 `defineContract`，自动推导客户端调用参数/返回值类型与宿主处理器签名。
+  - 发送前校验并快照序列化参数（拦截原型链污染、稀疏数组、循环引用、超长载荷 32 KB 上限），收到宿主结果后再次按 Schema 校验，严防脏数据进入业务层。
+- **多实例 / 微前端安全共享回调中心**：同一 `window` 下同时挂载多个桥接实例（甚至多个独立打包的微前端 Bundle）共享引用计数的全局回调与事件分发中心，互不抢占回调，最后实例 `dispose()` 时自动还原现场。
+- **离线 H5 资源包自描述清单（Manifest）**：内置 `createBundleManifest` 与 `verifyBundleCompatibility`，支持离线包构建期从契约生成能力清单，宿主挂载或热更新前自动校验必选能力并安全回退。
+- **新旧协议平滑兼容**：默认采用严格的 `v1` 信封协议，同时原生支持无版本号 `{ method, params, callbackId? }` 旧协议客户端与双协议服务端派发器，老客户端无需改代码即可平滑接入。
 
-```json
-{
-  "dependencies": {
-    "cross-host-bridge": "link:../cross-host-bridge"
-  }
-}
+---
+
+## 安装
+
+```bash
+npm install cross-host-bridge
+# 或
+pnpm add cross-host-bridge
+# 或
+yarn add cross-host-bridge
 ```
 
-使用项目现有的包管理器安装本地链接，并在构建应用前编译 SDK：
+> 环境要求：Node.js >= 18（构建与服务端派发）；浏览器 / WebView 运行时支持 ES2020+（SSR 环境安全，绝不读取 `navigator.userAgent` 猜测宿主）。
 
-```sh
-node ../cross-host-bridge/scripts/build.mjs
-```
+---
 
-活动与 PC 项目的 `dev` / `build` 已自动执行这一步；其他消费项目可放到自己的构建脚本前。编译脚本使用消费项目或 SDK 已有的 TypeScript，不会自动下载依赖。这里只有一个 SDK 需要编译，生成的 JS 最终随 H5 / PC 一起打包，无需单独部署。
+## 快速上手
 
-### H5 调用
+### 1. 定义共享通信契约
+
+在共享模块或应用内集中定义方法名、入参校验与返回值校验：
 
 ```ts
-import { createActivityBridge } from 'cross-host-bridge/activity'
+// contract.ts
+import { defineContract, defineMethod, schema } from 'cross-host-bridge'
 
-const bridge = createActivityBridge()
-// 每个页面实例打开后立即读取一次；后续 API 请求复用 H5 的内存缓存。
-const { token } = await bridge.getToken()
-// token === '' 表示未登录；非空值用于 Authorization: Bearer <token>。
-await bridge.openPage('membership')
-await bridge.openPage('closePage')
-// 在系统默认浏览器打开广告外链，保留当前活动页面。
-await bridge.openPage('externalBrowser', { url: 'https://www.example.com/offer' })
-// 页面卸载时释放；关闭方法也可由对应按钮单独调用。
-bridge.dispose()
-```
+export const appContract = defineContract({
+  // 读取宿主设备信息
+  getAppInfo: defineMethod({
+    params: schema.object({}),
+    result: schema.object({
+      platform: schema.enum(['ios', 'android', 'electron']),
+      appVersion: schema.string(64),
+    }),
+  }),
 
-在已有活动项目中直接使用其 `useHostNavigation()` 即可；该 composable 已负责实例生命周期。普通浏览器无法执行原生跳转，调用会返回 `UNSUPPORTED_HOST`。
-
-`notify` 发送 `{ method, params }`，不带 `protocolVersion` 或 `callbackId`。移动端发送后即完成，不等待原生回调，也不代表业务执行成功；PC 的 `invoke` 本身有响应，SDK 会继续检查其实际失败结果。只有双方明确需要回调的操作才使用 `call`：它添加 `callbackId`，接收 `{ success: true, data? }` 或 `{ success: false, error: "错误信息" }`，返回 `data` 或抛出错误。跳转和关闭不要求 `data.accepted`。
-
-### Electron 接收
-
-```ts
-import { createActivityDispatcher, type ActivityHandlers } from 'cross-host-bridge/activity'
-
-export function createActivityReceiver(handlers: ActivityHandlers) {
-  return createActivityDispatcher(handlers)
-}
-```
-
-PC 传入 `getToken`、`getHostInfo`、`openPage`、`closeWebView` 四个处理函数即可。活动 H5 的每个页面实例只调用一次 `getToken`；处理函数在收到这次调用时读取当前登录态，返回 `{ token: '不含 Bearer 前缀的 token' }`，未登录返回 `{ token: '' }`。跳转与关闭处理完成可不返回数据；已有 `{ accepted: true }` 返回值也兼容。`getHostInfo` 保留供现有 PC 内部调用，不是移动端接入要求。方法名、入参、结果类型自动从 SDK 获取，无需再引用活动项目的目录。
-
-已有 PC 项目应使用其活动窗口接入代码：主进程在确认 IPC 来自活动窗口、主 frame 和可信页面之后，调用 `dispatch(request)`；现有预加载通过 `window.ddjsqHost.invoke(request)` 转发（SDK 同时支持标准的 `hostBridge` 名称）。接入窗口管理时仍由 PC 决定何时导航、关闭，并保证页面先收到确认回执。
-
-### iOS / Android 已有接入
-
-客户端按交付的桥接指令，在已对接官网的接收代码中新增 `getToken`，并处理 `openPage`。token 查询使用同一无版本请求和回调入口：
-
-```js
-// H5 → 宿主；callbackId 由 H5 生成，宿主必须原样回传。
-const request = { method: 'getToken', params: {}, callbackId: 'ddbridge_example_1' }
-
-// 宿主 → H5；页面启动时返回当前 token，不包含 Bearer 前缀。
-window.__handleNativeCallback('ddbridge_example_1', {
-  success: true,
-  data: { token: '<当前登录 token>' },
-})
-```
-
-未登录时返回 `success: true, data: { token: '' }`；读取失败时返回 `success: false, error: '无法读取登录状态'`。`getToken` 必须返回结果，不能像 `openPage` 通知一样忽略回调。token 不放入页面 URL、localStorage、sessionStorage、Cookie、日志或交付文件；H5 只在当前页面实例的模块内存中保存，后续鉴权请求复用缓存，不会重复调用 `getToken`。登录、退出、切换账号或 token 刷新后，客户端应重新加载活动页，由新页面实例重新取一次。该方法不会自行刷新或延长登录凭证。
-
-`native/ios/`、`native/android/` 和 [native/README.md](native/README.md) 是此前 **v1 协议参考实现**，不包含本次 `getToken` 业务，不代表官网已部署协议，也不是本次活动的接入要求；它们不随 H5 ZIP 交付。
-
-## 活动方法
-
-| 方法 | 参数 | 返回值 |
-| --- | --- | --- |
-| `getToken` | `{}` | 必须回调 `data: { token: string }`；不含 Bearer 前缀，最多 16384 字符，未登录为空串 |
-| `openPage` | `{ page: 'accelerator' \| 'membership' \| 'closePage' \| 'bindPhone' \| 'realNameVerify' }` 或 `{ page: 'externalBrowser', url: string }` | 通知无需回执；按需回调时 `data` 可省略 |
-| `closeWebView`（历史兼容） | `{}` | 通知无需回执；按需回调时 `data` 可省略 |
-| `getHostInfo`（PC 内部兼容） | `{}` | 平台、App 版本、协议版本、可用方法 |
-
-业务代码使用 `bridge.getToken()` 等待响应，使用 `bridge.openPage(businessId)` 打开活动约定页面。底层请求关联和传输字段由 SDK 处理；三端业务层只配置活动定义的业务 ID。通用 v1 调用也继续兼容该契约。历史原生 v1 参考源码本轮不扩展，实际移动客户端需按桥接指令实现查询。
-
-`accelerator` 表示加速页，`membership` 表示会员页，`closePage` 表示关闭当前活动页。关闭仍通过 `openPage` 发送，消息为 `{ method: 'openPage', params: { page: 'closePage' } }`，不新增 `closePage` 方法，也不附带回调 ID。iOS / Android 在已有 `openPage` 接收代码中处理该业务 ID 并关闭当前活动 WebView；PC 映射到 `/profile`，复用导航确认后释放活动 BrowserView 的关闭流程。历史 `closeWebView` 方法继续兼容。
-
-`bindPhone` 和 `realNameVerify` 用于积分任务，分别映射到客户端已有的手机号绑定与实名认证流程。二者都使用 `{ method: 'openPage', params: { page } }`。
-
-`externalBrowser` 表示在系统默认浏览器打开外部链接，协议为 `{ method: 'openPage', params: { page: 'externalBrowser', url: 'https://www.example.com/offer' } }`。`url` 与 `page` 同级，仅此业务 ID 接受且必须提供 `url`；普通业务 ID 携带 `url`、额外字段或嵌套任意参数会被拒绝。`ActivityOpenPageParams` 和便捷入口的 `ActivityOpenPageArgs` 均为严格分支类型，`bridge.openPage('externalBrowser', { url })` 不能省略第二个参数。
-
-H5 和 PC 可从 `cross-host-bridge/activity` 导入 `normalizeActivityExternalUrl(value)` 复用校验；有效时返回规范化 URL，无效时返回 `null`。地址必须是完整 HTTP/HTTPS URL，输入及规范化结果最多 4096 字符，不允许首尾空白、控制字符、反斜杠或 URL 用户名/密码。SDK 在进入传输和宿主处理函数之前验证同一契约，宿主实际调用系统浏览器前仍应复核 URL。
-
-三端在现有 `openPage` 接收器中处理新业务 ID：PC 使用 Electron 主进程 `shell.openExternal(url)`；iOS 使用系统浏览器打开接口；Android 使用系统 `ACTION_VIEW` Intent。三端都保留当前活动页面，不把外链加载进承载活动的 WebView。移动端沿用只发送的通知语义，不新增回调约定；PC `invoke` 失败时 SDK 会保留失败结果。历史原生 v1 参考源码不随本次 H5 ZIP 交付，实际客户端按活动交付的桥接指令实现此分支。
-
-这些标识由活动项目定义并交给三端映射到各自真实业务。JS 参数校验在 `src/activity-contract.ts`，便捷入口在 `src/activity.ts`。新增能力时先约定方法和参数，再由对应客户端实现；单改 H5 不能让旧 App 获得新能力。移动端通知没有执行回执，不能据此判断旧客户端是否支持 `closePage`，也不应在发送后自动补发另一条关闭指令。
-
-## 自定义其他业务（按需）
-
-日常活动接入使用上面的 `activity` 入口即可。需要接入其他业务时，通用的 `core` / `client` / `server` 入口仍保留，可以在自己的项目直接定义方法，无需新建 npm 包：
-
-```ts
-// Consumer-owned methods.ts
-import { defineContract, defineMethod, schema } from 'cross-host-bridge/core'
-
-export const methods = defineContract({
-  calculate: defineMethod({
-    params: schema.object({ values: schema.array(schema.number()) }),
-    result: schema.number(),
+  // 打开端内页面或使用系统浏览器打开安全 HTTP(S) 外链
+  openRoute: defineMethod({
+    params: schema.union([
+      schema.object({ target: schema.enum(['settings', 'profile']) }),
+      schema.object({ target: schema.literal('external'), url: schema.httpUrl() }),
+    ]),
+    result: schema.optional(schema.json()),
   }),
 })
 ```
 
-```ts
-// Browser / WebView
-import { createHostBridge } from 'cross-host-bridge/client'
-import { methods } from './methods.js'
-
-const bridge = createHostBridge(methods)
-const sum = await bridge.call('calculate', { values: [2, 3] }) // number
-// Unmounting the page/component:
-bridge.dispose()
-```
+### 2. Web / H5 端发起调用与监听事件
 
 ```ts
-// Electron main process (after validating the sender frame and trusted URL)
-import { createBridgeDispatcher } from 'cross-host-bridge/server'
-import { methods } from './methods.js'
+import { BridgeError, createHostBridge } from 'cross-host-bridge'
+import { appContract } from './contract'
 
-const dispatch = createBridgeDispatcher(methods, {
-  calculate: ({ values }) => values.reduce((sum, value) => sum + value, 0),
+const bridge = createHostBridge(appContract, {
+  timeoutMs: 10000,      // 单次请求超时时间（默认 10000ms）
+  readyTimeoutMs: 600,   // 等待宿主延迟注入桥接对象的宽限时间（默认 600ms）
 })
-// Pass an authorized IPC request to await dispatch(request).
-```
 
-新增自定义业务时增加本地定义和对应宿主处理函数即可，不需要修改通用通信逻辑或发布 npm。
+// 1) 请求-响应调用（自动解包并返回强类型 data，失败抛出 BridgeError）
+try {
+  const info = await bridge.call('getAppInfo', {})
+  console.log(info.platform, info.appVersion)
+}
+catch (error) {
+  if (error instanceof BridgeError) {
+    console.warn('调用失败:', error.code, error.message)
+  }
+}
 
-`createBridgeDispatcher` 拒绝未注册的方法、无处理函数的方法、非法参数和不合合同的结果。它不负责识别 Electron IPC 调用者；主进程必须先验证发送窗口、主 frame 和可信地址，再派发。预加载只暴露受限的 `invoke`，不要向页面暴露整个 `ipcRenderer`。
-
-## 通信入口
-
-| 宿主 | 默认入口 | 数据 |
-| --- | --- | --- |
-| Electron | `window.hostBridge.invoke(request)` | 对象，返回 Promise 或响应对象 |
-| iOS | `window.webkit.messageHandlers[method].postMessage(request)`，回退 `NativeBridge` | 对象，异步全局回调 |
-| Android | `window.Android[method](json)`，回退 `callNative` | JSON 字符串，同步响应或异步全局回调 |
-
-已有桌面客户端的 `window.ddjsqHost.invoke` 作为兼容别名保留，优先级低于 `hostBridge`。接口检测只读取实际注入的函数，不依据 User-Agent 推断宿主。
-
-通用 `client` / `server` 入口使用的 v1 请求（活动入口使用上述无版本格式）：
-
-```json
-{"protocolVersion":1,"method":"calculate","params":{"values":[2,3]},"callbackId":"..."}
-```
-
-成功响应为 `{ success: true, data, callbackId? }`，失败响应为 `{ success: false, error: { code, message }, callbackId? }`。iOS / Android 可调用 `window.__handleNativeCallback(callbackId, response)`；字符串 JSON 响应也受支持。v1 的 `call` 返回经过合同校验的 `data`，失败时拒绝 Promise 并抛出 `BridgeError`。
-
-## 显式兼容旧协议
-
-其他业务需要无版本格式时，可使用独立的 `legacy` 入口并传入本业务的方法合同；活动页面已由 `activity` 入口封装，无需再用这里的示例：
-
-```ts
-import { createLegacyBridge } from 'cross-host-bridge/legacy'
-import { methods } from './methods.js'
-
-const legacy = createLegacyBridge(methods)
-const response = await legacy.call('calculate', { values: [2, 3] })
-if (response.success) console.log(response.data)
-else console.warn(response.error.message)
-```
-
-`legacy.call` 发送 `{ method, params, callbackId }`，返回完整的标准响应；原生业务失败保留为 `success: false`。非法参数、响应格式/结果不合合同、超时、释放或连接失败会拒绝 Promise。旧版字符串 `error` 归一化为 `{ code: 'NATIVE_ERROR', message }`。无 `data` 的成功响应必须在业务合同中显式允许，例如 `result: schema.optional(schema.json())`。
-
-旧版无回执业务使用 `await legacy.notify(method, params)`，只发送 `{ method, params }`，不生成 `callbackId`，返回值为 `undefined`。它只表示调用已发送，不表示宿主业务执行成功；不要据此显示业务成功状态。发送异常仍会拒绝 Promise。
-
-通用 `createBridgeDispatcher` 仍严格要求 v1。活动专用的 `createActivityDispatcher` 同时处理无版本请求和已有 PC v1 请求，并拒绝多余字段、非法回调标识、未知方法或页面。
-
-## 原生事件与生命周期
-
-两个客户端入口均支持：
-
-```ts
-const unsubscribe = bridge.on('stateChanged', (payload) => {
-  // Validate event payload in your business layer before using it.
+// 2) 单向通知（不生成 callbackId；移动端发出即完成，Electron/Flutter 还会检查宿主返回的错误）
+await bridge.notify('openRoute', {
+  target: 'external',
+  url: 'https://example.com/docs',
 })
-// Native: window.__NativeBridgeCallback.stateChanged(payload)
+
+// 3) 监听原生主动推送的事件（window.__NativeBridgeCallback[event](payload)）
+const unsubscribe = bridge.on('networkChanged', (payload) => {
+  console.log('网络状态变更:', payload)
+})
+
+// 4) 页面或组件卸载时释放（自动取消未完成请求与当前实例的全部事件订阅）
 unsubscribe()
-// Or bridge.off('stateChanged', listener), bridge.off('stateChanged')
 bridge.dispose()
 ```
 
-`on` 返回取消订阅函数，`off` 只移除此实例的订阅。`dispose` 取消此实例尚未完成的调用和订阅；最后一个实例释放时恢复已有全局回调。v1、legacy 及不同 bundle 中的底座副本共享窗口级回调中心，加载次序不影响请求归属。事件会分发给全部订阅者及已有处理函数；单个监听器抛错不会阻断其他订阅者。
+### 3. Electron / Node 宿主端派发请求
 
-SSR 创建实例不会访问不存在的 `window`；宿主调用会以 `UNSUPPORTED_HOST` 拒绝。组件应在挂载后创建/使用客户端，在卸载时释放。每次 SSR 请求应各自创建实例，不把带请求状态的 bridge 放到服务端共享单例中。
+preload 预加载脚本只暴露最小化的 `invoke` 通道（切勿暴露整个 `ipcRenderer`）：
 
-选项：`window`（测试或嵌入注入）、`timeoutMs`（默认 10000）、`readyTimeoutMs`（默认 600，等待宿主延迟注入）。
+```ts
+// preload.ts
+import { contextBridge, ipcRenderer } from 'electron'
 
-## 校验工具
+contextBridge.exposeInMainWorld('hostBridge', {
+  invoke: (request: unknown) => ipcRenderer.invoke('host-bridge', request),
+})
+```
 
-`schema` 提供 `string`、`number({ min, max, integer })`、`boolean`、`literal`、`enum`、`optional`、`array`、`object`、`record`、`json` 与 `unknown`。`object` 拒绝多余字段；`json` 拒绝循环引用、非有限数值及非 JSON 数据。`unknown` 仅适合确实无法约束的兼容边界，优先定义更具体的业务合同。
+主进程在校验调用方窗口、`senderFrame` 与可信页面地址后，交由 `createBridgeDispatcher` 派发：
 
-请求参数会序列化快照并再次校验，请求大小上限为 32768 个字符。客户端/服务端错误使用 `BridgeError.code`，包括 `UNSUPPORTED_METHOD`、`INVALID_PARAMS`、`INVALID_REQUEST`、`INVALID_RESPONSE`、`UNSUPPORTED_HOST`、`TIMEOUT`、`BRIDGE_DISPOSED` 和 `NATIVE_ERROR`。
+```ts
+// main.ts
+import { ipcMain, shell } from 'electron'
+import { BridgeError, createBridgeDispatcher } from 'cross-host-bridge/server'
+import { appContract } from './contract'
 
-iOS / Android 历史 v1 参考代码见 [native/README.md](native/README.md)；本次活动使用已有官网协议，不要求采用这些参考代码。
+const dispatch = createBridgeDispatcher(appContract, {
+  getAppInfo: () => ({
+    platform: 'electron',
+    appVersion: '1.0.0',
+  }),
+  openRoute: async (params) => {
+    if (params.target === 'external') {
+      await shell.openExternal(params.url)
+    }
+    return { accepted: true }
+  },
+})
 
-在本 SDK 已安装 TypeScript 时，运行 `npm test` 检查全部 JS 测试；也可以先从消费项目运行上述编译命令，再运行 `node --test ../cross-host-bridge/tests/*.test.mjs`。原生编译和真机联调仍在对应 App 工程完成。
+ipcMain.handle('host-bridge', async (event, request) => {
+  // ⚠️ 派发前请务必校验 event.sender 与 event.senderFrame 是否属于可信页面
+  return await dispatch(request)
+})
+```
+
+---
+
+## iOS 与 Android 原生接入
+
+本仓库提供了开箱即用的原生安全接收器源码，完整说明、安全边界与混淆规则见 **[native/README.md](./native/README.md)**。
+
+### iOS / macOS (`WKWebView`，iOS 15+ / macOS 12+)
+
+- **方式一（Swift Package Manager）**：在 Xcode 中直接添加本仓库地址（产品名 `CrossHostBridge`）：
+  ```swift
+  .package(url: "https://gitee.com/yemaoyang/cross-host-bridge.git", from: "1.0.0")
+  ```
+- **方式二（源码直拷）**：将 [`native/ios/HostBridge.swift`](./native/ios/HostBridge.swift) 与 [`native/ios/HostBridgeRegistry.swift`](./native/ios/HostBridgeRegistry.swift) 加入 App Target。
+
+```swift
+import WebKit
+import CrossHostBridge
+
+@MainActor
+func setupBridge(webView: WKWebView, localEntryHTML: URL) throws -> HostBridge {
+    let builder = HostBridgeRegistry.Builder()
+
+    try builder.register(
+        "getAppInfo",
+        validateParams: { params in
+            guard params.isEmpty else {
+                throw HostBridgeFailure(code: "INVALID_PARAMS", message: "参数必须为空对象")
+            }
+        },
+        validateResult: { data in
+            guard data["platform"] is String, data["appVersion"] is String else {
+                throw HostBridgeFailure(code: "INVALID_RESPONSE", message: "返回字段缺失")
+            }
+        }
+    ) { _, _ in
+        HostBridgeResult(data: ["platform": "ios", "appVersion": "1.0.0"])
+    }
+
+    // mutating: true 保证 afterReply 副作用在 JS 确认收到成功回调后才执行，避免页面销毁竞态
+    try builder.register("openRoute", mutating: true, validateParams: { _ in }, validateResult: { _ in }) { params, _ in
+        HostBridgeResult(data: ["accepted": true]) {
+            // 在此安全执行原生路由跳转或关闭当前 WebView 容器
+        }
+    }
+
+    let bridge = try HostBridge(webView: webView, entryURL: localEntryHTML, registry: builder.build())
+    bridge.load()
+
+    // 原生主动向 H5 推送事件：
+    try? bridge.emit("networkChanged", data: ["online": true])
+    return bridge
+}
+```
+
+### Android (`android.webkit.WebView`，依赖 AndroidX WebKit)
+
+1. 将 [`native/android/`](./native/android) 下的 `HostBridge.kt`、`HostBridgeRegistry.kt`、`HostWebViewClient.kt`、`TrustedAssetBundle.kt` 放入工程（包名 `dev.crosshost.bridge`）。
+2. 在 Release 混淆配置中引入 [`native/android/consumer-rules.pro`](./native/android/consumer-rules.pro)。
+
+```kotlin
+import android.webkit.WebView
+import dev.crosshost.bridge.*
+import org.json.JSONObject
+
+fun setupBridge(webView: WebView): HostBridge {
+    val registry = HostBridgeRegistry.Builder()
+        .register(
+            name = "getAppInfo",
+            validateParams = { require(it.length() == 0) },
+            validateResult = { require(it.opt("platform") is String) }
+        ) { _, _ ->
+            HostBridgeResult(JSONObject().put("platform", "android").put("appVersion", "1.0.0"))
+        }
+        .build()
+
+    // 自动挂载 app/src/main/assets/webapp/index.html 并拦截非授信资源请求
+    val bridge = HostBridge.install(webView, registry, TrustedAssetBundle("webapp", "index.html"))
+    bridge.load()
+
+    // 原生主动向 H5 推送事件：
+    bridge.emit("networkChanged", JSONObject().put("online", true))
+    return bridge
+}
+```
+
+> **已有自研原生接收器的 App 工程**：无需替换原生层，只需遵循下方协议表接收请求并调用 `window.__handleNativeCallback(callbackId, response)` 回传 JSON 对象或 JSON 字符串即可直接配合本 JS SDK 使用。
+
+---
+
+## 多平台传输矩阵与自定义适配器
+
+SDK 仅通过检测实际注入的函数识别宿主环境，**从不依赖 User-Agent 嗅探**：
+
+| 平台 (`detectPlatform()`) | 默认宿主注入入口 | 响应完成机制 |
+| --- | --- | --- |
+| **`ios`** (`WKWebView`) | `window.webkit.messageHandlers[method \| 'NativeBridge'].postMessage(req)` | `window.__handleNativeCallback(callbackId, res)` |
+| **`android`** (`WebView`) | `window.Android[method \| 'callNative'](json)` | 同步返回 JSON 或 `window.__handleNativeCallback(callbackId, res)` |
+| **`electron`** | `window.hostBridge.invoke(req)`（可通过 `hostGlobals` 配置多个别名） | 返回 `Promise<BridgeResponse>` |
+| **`flutter`** (`InAppWebView`) | `window.flutter_inappwebview.callHandler('NativeBridge', req)` | 返回 `Promise<BridgeResponse>` |
+| **`react-native`** (`WebView`) | `window.ReactNativeWebView.postMessage(json)` | `window.__handleNativeCallback(callbackId, res)` |
+| **`webview2`** (Windows) | `window.chrome.webview.postMessage(req)` | `window.__handleNativeCallback(callbackId, res)` |
+| **`custom`** (鸿蒙 ArkWeb / Tauri 等) | `options.transport` 自定义传输器 | 按 `promiseResult: true \| false` 自动适配 |
+
+### 接入 HarmonyOS ArkWeb / Tauri 等自定义容器
+
+```ts
+const bridge = createHostBridge(appContract, {
+  transport: {
+    platform: 'custom',
+    promiseResult: true, // 若宿主直接返回 Promise/结果对象设为 true；若走 __handleNativeCallback 异步回调设为 false
+    send: request => (window as any).ArkWebBridge.invoke(request),
+  },
+})
+```
+
+---
+
+## 历史旧协议与自定义注入名兼容
+
+如果存量客户端已部署无版本号的 `{ method, params, callbackId? }` 协议，或使用了自定义的 `window` 注入对象名与回调前缀，无需修改客户端原生代码：
+
+```ts
+import { createHostBridge, createLegacyDispatcher } from 'cross-host-bridge'
+
+// H5 端：发送无 protocolVersion 信封，兼容历史桌面端别名与自定义回调 ID 前缀
+const bridge = createHostBridge(appContract, {
+  envelope: 'unversioned',
+  hostGlobals: ['hostBridge', 'legacyDesktopHost'],
+  androidGlobals: ['Android', 'LegacyAndroidBridge'],
+  callbackIdPrefix: 'myapp_',
+})
+
+// 宿主派发端：同时接收无版本号请求（含无 callbackId 的通知）与 v1 请求
+const dispatch = createLegacyDispatcher(appContract, handlers)
+```
+
+> 若希望客户端不自动抛出业务异常而是拿回完整的 `{ success: boolean, data?, error? }` 原始响应对象，可使用 `cross-host-bridge/legacy` 中的 `createLegacyBridge(contract, options)`。
+
+---
+
+## 离线 H5 资源包清单与能力校验
+
+针对将 H5 打包为离线包内置或远程热更新到 App / Electron 的场景，SDK 提供了构建期清单生成与加载前宿主能力兼容性校验工具：
+
+```ts
+import {
+  createBundleManifest,
+  getRegisteredCapabilities,
+  verifyBundleCompatibility,
+} from 'cross-host-bridge'
+import { appContract } from './contract'
+
+// 1. H5 离线包构建脚本中自动从契约生成 manifest.json：
+const manifest = createBundleManifest(appContract, {
+  name: 'marketing-offline-bundle',
+  version: '1.2.0',
+  entry: 'index.html',
+  requiredMethods: ['getAppInfo'],
+  optionalMethods: ['openRoute'],
+  checksum: 'sha256-...',
+})
+
+// 2. 客户端/桌面端挂载热更新离线包前校验宿主能力，缺必选能力时自动降级回内置离线包：
+const hostCapabilities = getRegisteredCapabilities(appContract, handlers)
+const check = verifyBundleCompatibility(manifest, hostCapabilities)
+if (!check.compatible) {
+  console.warn('当前客户端缺少新版离线包所需的桥接方法，回退内置包:', check.missingRequired)
+}
+```
+
+---
+
+## Schema 校验 API 速查
+
+`schema` 提供零依赖运行时校验并支持 `Infer<typeof mySchema>` 静态类型推导：
+
+| 校验器 | 说明 |
+| --- | --- |
+| `schema.string(maxLength?, { minLength? })` | 字符串长度校验（默认最大 `256` 字符） |
+| `schema.number({ min?, max?, integer? })` | 有限数值校验（自动拒绝 `NaN` / `Infinity`，可选范围与整数约束） |
+| `schema.boolean()` | 严格布尔值 |
+| `schema.literal(value)` | 字面量精确匹配（支持 `string \| number \| boolean \| null`） |
+| `schema.enum(['a', 'b'] as const)` | 字符串枚举 |
+| `schema.httpUrl({ maxLength?, protocols? })` | 严格外部 HTTP/HTTPS URL 校验（拒绝 `javascript:`/`file:`/`data:`、账号密码、控制字符与反斜杠）；亦可直接调用 `normalizeHttpUrl(url)` 获取规范化地址 |
+| `schema.object({ ... })` | 精确对象结构（拒绝未声明的多余字段与原型链继承字段；兼容 `strictNullChecks: false` 工程） |
+| `schema.array(itemSchema, maxLength?)` | 数组校验（默认最多 `100` 项，自动拒绝稀疏数组） |
+| `schema.record(valueSchema, maxKeys?)` | 键值字典校验（默认最多 `100` 个键） |
+| `schema.optional(inner)` / `schema.nullable(inner)` | 允许 `undefined` / 允许 `null` |
+| `schema.union([schemaA, schemaB])` | 联合类型 / 可辨识分支类型 |
+| `schema.refine(inner, predicate)` | 自定义业务断言精化校验 |
+| `schema.json()` / `schema.unknown()` | 严格可序列化 JSON 值（拒绝循环引用、函数、Date、Symbol） / 任意未知值 |
+
+---
+
+## 错误码规范（`BridgeError.code`）
+
+所有异常均为 `BridgeError` 实例（支持跨 ESM/CJS 与多 Bundle `instanceof BridgeError` 识别）：
+
+| 错误码 | 触发场景 |
+| --- | --- |
+| `UNSUPPORTED_HOST` | 当前运行环境未注入任何原生桥接容器（如普通外部浏览器或 SSR 服务端） |
+| `UNSUPPORTED_METHOD` | 方法未在契约中注册，或当前客户端版本尚未实现该方法 |
+| `INVALID_PARAMS` | 调用参数未通过 Schema 校验、无法 JSON 序列化或总请求超过 32,768 字符上限 |
+| `INVALID_REQUEST` | 宿主派发器收到格式非法、版本号错误、含未知字段或 `callbackId` 非法的请求 |
+| `INVALID_RESPONSE` | 宿主返回了无法解析的响应、`callbackId` 不匹配或返回数据不符合 `result` Schema |
+| `TIMEOUT` | 宿主在 `timeoutMs` 时间内未响应 |
+| `BRIDGE_DISPOSED` | 请求完成前实例已被调用 `bridge.dispose()` 释放 |
+| `NATIVE_ERROR` | 宿主侧处理失败或抛出异常（未显式声明为 `BridgeError` 的宿主内部异常细节会被自动掩码脱敏，防止泄露内部路径或敏感信息） |
+
+---
+
+## 模块导出路径
+
+| 导入路径 | 用途 |
+| --- | --- |
+| `cross-host-bridge` | 完整 SDK 聚合导出 |
+| `cross-host-bridge/core` | `schema`、`defineContract`、`defineMethod`、`BridgeError`、`normalizeHttpUrl`、离线包 Manifest 工具 |
+| `cross-host-bridge/contract` | 纯契约定义原语（适合零运行时副作用的独立协议定义文件） |
+| `cross-host-bridge/client` | `createHostBridge`（客户端） |
+| `cross-host-bridge/legacy` | `createLegacyBridge`、`createLegacyDispatcher`（旧版无版本信封兼容） |
+| `cross-host-bridge/server` | `createBridgeDispatcher`、`createCompatDispatcher`、`getRegisteredCapabilities`（Electron / Node 宿主派发端） |
+
+---
+
+## 开发与测试
+
+```bash
+# 编译 ESM + CommonJS 双产物与类型声明
+npm run build
+
+# 运行全量单元测试
+npm test
+```
+
+## 开源协议
+
+[MIT](./LICENSE) © 2026 yemaoyang

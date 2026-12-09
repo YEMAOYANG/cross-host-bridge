@@ -26,6 +26,8 @@ class HostBridgeRegistry private constructor(private val methods: Map<String, Me
             ?: throw HostBridgeFailure("UNSUPPORTED_METHOD", "当前客户端暂不支持此功能")
         try {
             method.validateParams(params)
+        } catch (failure: HostBridgeFailure) {
+            throw HostBridgeFailure("INVALID_PARAMS", failure.message)
         } catch (_: Exception) {
             throw HostBridgeFailure("INVALID_PARAMS", "桥接参数不符合方法定义")
         }
@@ -38,6 +40,8 @@ class HostBridgeRegistry private constructor(private val methods: Map<String, Me
         }
         try {
             method.validateResult(result.data)
+        } catch (failure: HostBridgeFailure) {
+            throw HostBridgeFailure("INVALID_RESPONSE", failure.message)
         } catch (_: Exception) {
             throw HostBridgeFailure("INVALID_RESPONSE", "客户端返回的数据无效")
         }

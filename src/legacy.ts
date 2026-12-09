@@ -1,8 +1,11 @@
 import type { BridgeContract, MethodParams, MethodResult } from './core.js'
 import { createRuntime } from './runtime.js'
 import type { BridgeOptions, NativeEventListener, Platform } from './runtime.js'
+import { createCompatDispatcher } from './server.js'
 
 export { BridgeError } from './core.js'
+export { createCompatDispatcher as createLegacyDispatcher }
+export type { BridgeHandlers, PartialBridgeHandlers, UnversionedBridgeResponse as LegacyDispatcherResponse } from './server.js'
 export type { LegacyRequest, BridgeWindow as LegacyBridgeWindow, NativeEventListener, Platform } from './runtime.js'
 export type LegacyBridgeOptions = BridgeOptions
 export type LegacyBridgeResponse<T = unknown> =
@@ -27,6 +30,9 @@ export function createLegacyBridge<C extends BridgeContract>(contract: C, option
       return await runtime.request(method, params, false) as LegacyBridgeResponse<MethodResult<C, typeof method>>
     },
     async notify(method, params) { await runtime.request(method, params, false, true) },
-    detectPlatform: runtime.detectPlatform, on: runtime.on, off: runtime.off, dispose: runtime.dispose,
+    detectPlatform: runtime.detectPlatform,
+    on: runtime.on,
+    off: runtime.off,
+    dispose: runtime.dispose,
   }
 }

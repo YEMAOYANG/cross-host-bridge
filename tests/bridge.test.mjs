@@ -25,19 +25,29 @@ test('v1 sends a versioned envelope through the generic Electron entry', async t
   assert.equal(await bridge.call('echo', { text: 'hello' }), 'hello')
   assert.deepEqual(Object.keys(request).sort(), ['callbackId', 'method', 'params', 'protocolVersion'])
   assert.equal(request.protocolVersion, 1)
+  assert.match(request.callbackId, /^chb_[a-z0-9]+_[a-z0-9]+$/)
   assert.equal(bridge.detectPlatform(), 'electron')
 })
 
-test('existing Electron injection remains a compatibility alias', async t => {
-  const bridge = create(t, createHostBridge, { ddjsqHost: { invoke: () => ok('legacy desktop') } })
-  assert.equal(await bridge.call('echo', { text: '' }), 'legacy desktop')
-})
+test('configured hostGlobals support custom desktop aliases in priority order', async t => {
+  const fallbackOnly = create(
+    t,
+    createHostBridge,
+    { legacyHost: { invoke: () => ok('legacy desktop') } },
+    { hostGlobals: ['hostBridge', 'legacyHost'] },
+  )
+  assert.equal(await fallbackOnly.call('echo', { text: '' }), 'legacy desktop')
 
-test('generic Electron entry takes priority over its compatibility alias', async t => {
-  const bridge = create(t, createHostBridge, {
-    hostBridge: { invoke: () => ok('generic') }, ddjsqHost: { invoke: () => { throw new Error('must not run') } },
-  })
-  assert.equal(await bridge.call('echo', { text: '' }), 'generic')
+  const prioritized = create(
+    t,
+    createHostBridge,
+    {
+      hostBridge: { invoke: () => ok('generic') },
+      legacyHost: { invoke: () => { throw new Error('must not run') } },
+    },
+    { hostGlobals: ['hostBridge', 'legacyHost'] },
+  )
+  assert.equal(await prioritized.call('echo', { text: '' }), 'generic')
 })
 
 test('legacy call sends no protocolVersion and returns the whole validated response', async t => {
@@ -65,7 +75,7 @@ test('legacy success without data is only allowed by the method result schema', 
   await rejects(bridge.call('echo', { text: '' }), 'INVALID_RESPONSE')
 })
 
-test('notify is one-way: no callbackId, no protocolVersion, no fabricated response', async t => {
+test('notify is one-way: no callbackId, no protocolVersion on legacy, no fabricated response', async t => {
   let request
   const bridge = create(t, createLegacyBridge, { webkit: { messageHandlers: { NativeBridge: {
     postMessage(value) { request = value },
